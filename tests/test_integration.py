@@ -286,3 +286,39 @@ async def test_async_delete_delegation_to_background():
 
         # Verify it schedules a background task on the event loop
         mock_bg_task.assert_called_once()
+
+
+def test_async_get_tools():
+    """Test that async_get_tools returns the expected LLM tools."""
+    from custom_components.automation_script_manager.llm import async_get_tools
+    from homeassistant.helpers.llm import LLM_API_ASSIST
+
+    hass = MagicMock()
+    llm_context = MagicMock()
+
+    # Create mock intent handlers
+    mock_handler_1 = MagicMock()
+    mock_handler_1.intent_type = "CreateAutomation"
+
+    mock_handler_2 = MagicMock()
+    mock_handler_2.intent_type = "CreateScript"
+
+    mock_handler_other = MagicMock()
+    mock_handler_other.intent_type = "SomeOtherIntent"
+
+    with patch(
+        "homeassistant.helpers.intent.async_get",
+        return_value=[mock_handler_1, mock_handler_2, mock_handler_other],
+    ):
+        # Test with incorrect API ID
+        res_none = async_get_tools(hass, llm_context, "other_api")
+        assert res_none is None
+
+        # Test with correct API ID
+        res = async_get_tools(hass, llm_context, LLM_API_ASSIST)
+        assert res is not None
+        assert len(res.tools) == 2
+        tool_names = {t.name for t in res.tools}
+        assert "CreateAutomation" in tool_names
+        assert "CreateScript" in tool_names
+        assert "SomeOtherIntent" not in tool_names

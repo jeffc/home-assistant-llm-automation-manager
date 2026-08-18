@@ -29,6 +29,7 @@ custom_components/automation_script_manager/
 ├── config_flow.py       # Config & Options Flow handler (UI Setup & Settings)
 ├── services.yaml        # Action metadata, descriptions, and UI selectors
 ├── intent.py            # Custom intent handlers mapping actions to LLM tools
+├── llm.py               # Exposes custom intent handlers as LLM platform tools (since 2026.08)
 └── translations/
     └── en.json          # Translation strings for UI configuration fields
 ```
