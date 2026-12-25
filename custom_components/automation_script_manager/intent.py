@@ -90,11 +90,13 @@ class CreateAutomationIntent(intent.IntentHandler):
         if let_llm_assign_icon:
             icon_hint = (
                 "\n\nICON ASSIGNMENT GUIDELINE:\n"
-                "You should pick an appropriate Material Design Icon (MDI) for the created "
+                "You may pick an appropriate Material Design Icon (MDI) for the created "
                 "or updated entity and pass it in the 'icon' slot (e.g. 'mdi:lightbulb' "
-                "for lights, 'mdi:fan' for fans). Use your general MDI knowledge, or call "
-                "`GetCommonIcons` with 'search_term' to search for icons, or call "
-                "`GetCommonIcons` with 'icon_to_validate' to check if a specific icon exists."
+                "for lights, 'mdi:fan' for fans). Prefer your general MDI knowledge directly; "
+                "if unsure, call `GetCommonIcons` at most once with 'search_term' to search "
+                "common, active server, and full MDI catalog icons, or with 'icon_to_validate' "
+                "to check if a specific icon exists. Never make repeated icon searches if an "
+                "exact match is not found—pick a general icon or omit the 'icon' slot."
             )
 
         part1 = (
@@ -402,11 +404,13 @@ class CreateScriptIntent(intent.IntentHandler):
         if let_llm_assign_icon:
             icon_hint = (
                 "\n\nICON ASSIGNMENT GUIDELINE:\n"
-                "You should pick an appropriate Material Design Icon (MDI) for the created "
+                "You may pick an appropriate Material Design Icon (MDI) for the created "
                 "or updated entity and pass it in the 'icon' slot (e.g. 'mdi:lightbulb' "
-                "for lights, 'mdi:fan' for fans). Use your general MDI knowledge, or call "
-                "`GetCommonIcons` with 'search_term' to search for icons, or call "
-                "`GetCommonIcons` with 'icon_to_validate' to check if a specific icon exists."
+                "for lights, 'mdi:fan' for fans). Prefer your general MDI knowledge directly; "
+                "if unsure, call `GetCommonIcons` at most once with 'search_term' to search "
+                "common, active server, and full MDI catalog icons, or with 'icon_to_validate' "
+                "to check if a specific icon exists. Never make repeated icon searches if an "
+                "exact match is not found—pick a general icon or omit the 'icon' slot."
             )
 
         part1 = (
@@ -987,10 +991,12 @@ class GetCommonIconsIntent(intent.IntentHandler):
 
     intent_type = "GetCommonIcons"
     description = (
-        "Search common/active icons or validate any Material Design Icon (MDI) "
-        "used in Home Assistant. Allows looking up common icon names by keyword "
-        "(search_term) or validating that a specific icon exists (icon_to_validate) "
-        "before using it. You can also use your own general knowledge of MDI icon names."
+        "Search common icons, active server icons, and the full Material Design Icons (MDI) "
+        "catalog by keyword (search_term), or validate that a specific icon exists "
+        "(icon_to_validate, returning similar suggestions if invalid). "
+        "Prefer your general MDI knowledge directly; if no exact match is found, do not "
+        "repeat icon searches—instead choose a general icon (such as 'mdi:bell' or "
+        "'mdi:cog') or omit the 'icon' parameter."
     )
 
     def __init__(self, hass: HomeAssistant) -> None:
@@ -1016,22 +1022,55 @@ class GetCommonIconsIntent(intent.IntentHandler):
 
         response = intent_obj.create_response()
 
-        from . import async_get_common_icons
+        from . import async_ensure_mdi_icons_loaded, async_get_common_icons
+
+        if (icon_to_validate and icon_to_validate.strip()) or (search_term and search_term.strip()):
+            await async_ensure_mdi_icons_loaded(intent_obj.hass)
 
         result = async_get_common_icons(intent_obj.hass, search_term, icon_to_validate)
 
         speech_parts = []
+        cleaned_validate = icon_to_validate.strip() if icon_to_validate else None
 
-        if icon_to_validate:
+        if cleaned_validate:
             valid = result.get("valid", False)
-            status = "is valid and exists" if valid else "is NOT valid or does not exist"
-            speech_parts.append(f"Icon '{icon_to_validate}' {status}.")
+            if valid:
+                if not cleaned_validate.lower().startswith("mdi:"):
+                    speech_parts.append(
+                        f"Icon '{icon_to_validate}' is valid and exists "
+                        f"(use 'mdi:{cleaned_validate.lower()}')."
+                    )
+                else:
+                    speech_parts.append(f"Icon '{icon_to_validate}' is valid and exists.")
+            else:
+                speech_parts.append(f"Icon '{icon_to_validate}' is NOT valid or does not exist.")
+                suggestions = result.get("suggestions")
+                if suggestions:
+                    speech_parts.append("\nSimilar valid icons:")
+                    for item in suggestions:
+                        speech_parts.append(f"- `{item['icon']}`: {item['description']}")
+                elif "icons" not in result:
+                    speech_parts.append(
+                        "Do not keep retrying icon searches; instead choose a general icon from "
+                        "your MDI knowledge (such as 'mdi:bell', 'mdi:cog', 'mdi:clock', or "
+                        "'mdi:home-assistant') or omit the 'icon' parameter."
+                    )
 
         if "icons" in result:
             icons = result["icons"]
             if not icons:
-                if not icon_to_validate:
-                    speech_parts.append("No matching icons found.")
+                if not cleaned_validate or not result.get("valid", False):
+                    term_msg = (
+                        f" for '{search_term.strip()}'"
+                        if search_term and search_term.strip()
+                        else ""
+                    )
+                    speech_parts.append(
+                        f"No matching icons found{term_msg}. Do not keep retrying icon searches; "
+                        "instead choose a general icon from your MDI knowledge (such as "
+                        "'mdi:bell', 'mdi:cog', 'mdi:clock', or 'mdi:home-assistant') or omit "
+                        "the 'icon' parameter."
+                    )
             else:
                 speech_parts.append("\nMatching icons:")
                 for item in icons:

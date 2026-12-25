@@ -310,11 +310,11 @@ Evaluates (renders) a Jinja2 template with optional variables and returns the re
 - `variables` (Optional): A dictionary of variables to pass into the template context.
 
 ### `automation_script_manager.get_common_icons`
-Search common icons, active server icons, or validate any Material Design Icon (MDI) used in Home Assistant.
+Search common icons, active server icons, and the full Material Design Icons (MDI) catalog, or validate any MDI icon used in Home Assistant.
 
 **Parameters:**
-- `search_term` (Optional): A search term to filter icon name, category, or description within the common/active icons list.
-- `icon_to_validate` (Optional): A specific icon name (e.g. `mdi:lightbulb`) to check if it exists in Home Assistant's full MDI database.
+- `search_term` (Optional): A search term to filter icons by name, category, description, or MDI keywords across common icons, active server icons, and Home Assistant's full MDI catalog.
+- `icon_to_validate` (Optional): A specific icon name (e.g. `mdi:lightbulb`) to check if it exists in Home Assistant's full MDI database (returning similar suggestions when invalid).
 
 ---
 
@@ -324,4 +324,4 @@ The integration automatically registers custom intents that are exposed as tools
   *   **Restriction**: To preserve user privacy and security, this intent enforces that the target entity **must be exposed** to the conversation assistant (i.e. `async_should_expose(hass, "conversation", entity_id)` must be true). If the entity is not exposed, the tool call returns an error.
 - **`GetTemplateHelperDocs`**: Allows the LLM to search or inspect the available Jinja2 template helper functions, filters, and tests registered in Home Assistant to aid in template generation.
 - **`RenderTemplate`**: Allows the LLM to evaluate (render) any Jinja2 template with optional variables. This can be used to test template expressions or render dynamic output for the user.
-- **`GetCommonIcons`**: Allows the LLM to search common and active server MDI icons, or validate that a specific icon exists in the full MDI database.
+- **`GetCommonIcons`**: Allows the LLM to search common icons, active server icons, and the full Material Design Icons (MDI) catalog by keyword, or validate that a specific icon exists (with similar suggestions if invalid).

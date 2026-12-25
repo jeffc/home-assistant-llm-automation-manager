@@ -6,6 +6,7 @@ import uuid
 import asyncio
 import json
 import ast
+import re
 from typing import Any
 
 import voluptuous as vol
@@ -783,14 +784,256 @@ COMMON_ICONS = [
 ]
 
 
+_ICON_SEARCH_STOP_WORDS = frozenset(
+    {"a", "an", "the", "for", "of", "to", "in", "on", "with", "and", "or", "is", "my"}
+)
+_MDI_ICONS_CACHE: tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None = None
+_MDI_ICONS_LOADED: bool = False
+
+
+def _tokenize_icon_text(text: str) -> list[str]:
+    """Split text into lowercase alphanumeric tokens."""
+    return [t for t in re.split(r"[^a-z0-9]+", text.lower()) if t]
+
+
+def _icon_token_variants(token: str) -> list[str]:
+    """Return a search token along with simple singularized variants."""
+    variants = [token]
+    if len(token) > 4 and token.endswith("ies"):
+        variants.append(token[:-3] + "y")
+    elif len(token) > 3 and token.endswith("es"):
+        variants.append(token[:-2])
+        variants.append(token[:-1])
+    elif len(token) > 3 and token.endswith("s"):
+        variants.append(token[:-1])
+    return variants
+
+
+def _load_mdi_icons() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None:
+    """Load and pre-index Home Assistant's bundled MDI icon catalog once."""
+    global _MDI_ICONS_CACHE, _MDI_ICONS_LOADED
+    if _MDI_ICONS_LOADED:
+        return _MDI_ICONS_CACHE
+
+    try:
+        import hass_frontend
+
+        frontend_path = hass_frontend.__path__[0]
+        json_path = os.path.join(frontend_path, "static", "mdi", "iconList.json")
+        if not os.path.exists(json_path):
+            _MDI_ICONS_LOADED = True
+            return None
+
+        with open(json_path, encoding="utf-8") as f:
+            all_icons = json.load(f)
+
+        indexed: list[dict[str, Any]] = []
+        by_name: dict[str, dict[str, Any]] = {}
+        for entry in all_icons:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            name_lower = name.strip().lower()
+            keywords = [
+                kw for kw in (entry.get("keywords") or []) if isinstance(kw, str) and kw.strip()
+            ]
+            name_tokens = _tokenize_icon_text(name_lower)
+            kw_tokens: set[str] = set()
+            for kw in keywords:
+                kw_tokens.update(_tokenize_icon_text(kw))
+            record = {
+                "name": name_lower,
+                "icon": f"mdi:{name_lower}",
+                "keywords": keywords,
+                "name_tokens": name_tokens,
+                "name_token_set": set(name_tokens),
+                "kw_tokens": kw_tokens,
+            }
+            indexed.append(record)
+            by_name[name_lower] = record
+
+        _MDI_ICONS_CACHE = (indexed, by_name)
+    except Exception as err:
+        _LOGGER.warning("Failed to load iconList.json: %s", err)
+        _MDI_ICONS_CACHE = None
+
+    _MDI_ICONS_LOADED = True
+    return _MDI_ICONS_CACHE
+
+
+async def async_ensure_mdi_icons_loaded(hass: HomeAssistant) -> None:
+    """Load the MDI icon catalog in the executor if it has not been cached yet."""
+    if not _MDI_ICONS_LOADED:
+        await hass.async_add_executor_job(_load_mdi_icons)
+
+
+def _search_icons(
+    term: str,
+    common_icons: list[dict[str, Any]],
+    active_icon_counts: dict[str, int],
+    mdi_catalog: tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None,
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    """Rank common, active server, and full MDI catalog icons matching term."""
+    raw = term.strip().lower()
+    if raw.startswith("mdi:"):
+        raw = raw[4:]
+    raw_tokens = _tokenize_icon_text(raw)
+    tokens = [t for t in raw_tokens if t not in _ICON_SEARCH_STOP_WORDS] or raw_tokens
+    if not tokens:
+        return []
+
+    slug = "-".join(raw_tokens)
+    token_vars = [_icon_token_variants(t) for t in tokens]
+    mdi_indexed, mdi_by_name = mdi_catalog if mdi_catalog is not None else ([], {})
+
+    seen_icons: set[str] = set()
+    candidates: list[
+        tuple[int, int, str, list[str], set[str], set[str], dict[str, Any] | None, list[str]]
+    ] = []
+
+    for item in common_icons:
+        icon = item["icon"]
+        icon_lower = icon.lower()
+        name = icon_lower[4:] if icon_lower.startswith("mdi:") else icon_lower
+        seen_icons.add(icon_lower)
+        mdi_entry = mdi_by_name.get(name)
+        name_tokens = mdi_entry["name_tokens"] if mdi_entry else _tokenize_icon_text(name)
+        name_token_set = mdi_entry["name_token_set"] if mdi_entry else set(name_tokens)
+        kw_tokens = set(_tokenize_icon_text(item.get("description", "")))
+        kw_tokens.update(_tokenize_icon_text(item.get("category", "")))
+        if mdi_entry:
+            kw_tokens.update(mdi_entry["kw_tokens"])
+        candidates.append(
+            (
+                2,
+                active_icon_counts.get(icon, 0),
+                name,
+                name_tokens,
+                name_token_set,
+                kw_tokens,
+                item,
+                [],
+            )
+        )
+
+    for active_icon, count in active_icon_counts.items():
+        icon_lower = active_icon.lower()
+        if icon_lower in seen_icons:
+            continue
+        seen_icons.add(icon_lower)
+        name = icon_lower[4:] if icon_lower.startswith("mdi:") else icon_lower
+        mdi_entry = mdi_by_name.get(name)
+        name_tokens = mdi_entry["name_tokens"] if mdi_entry else _tokenize_icon_text(name)
+        name_token_set = mdi_entry["name_token_set"] if mdi_entry else set(name_tokens)
+        kw_tokens = mdi_entry["kw_tokens"] if mdi_entry else set()
+        kws = mdi_entry["keywords"] if mdi_entry else []
+        candidates.append((1, count, name, name_tokens, name_token_set, kw_tokens, None, kws))
+
+    for entry in mdi_indexed:
+        icon_lower = entry["icon"].lower()
+        if icon_lower in seen_icons:
+            continue
+        seen_icons.add(icon_lower)
+        candidates.append(
+            (
+                0,
+                0,
+                entry["name"],
+                entry["name_tokens"],
+                entry["name_token_set"],
+                entry["kw_tokens"],
+                None,
+                entry["keywords"],
+            )
+        )
+
+    scored: list[
+        tuple[tuple[int, int, int, int, int, int, int], str, dict[str, Any] | None, list[str]]
+    ] = []
+    for (
+        priority,
+        active_count,
+        name,
+        name_tokens,
+        name_token_set,
+        kw_tokens,
+        common_item,
+        kws,
+    ) in candidates:
+        exact_slug = 1 if (name == slug or name == raw) else 0
+        matched = 0
+        quality = 0
+        for variants in token_vars:
+            best = 0
+            for v in variants:
+                if v in name_token_set:
+                    best = max(best, 10)
+                elif len(v) >= 2 and any(nt.startswith(v) for nt in name_tokens):
+                    best = max(best, 7)
+                elif v in kw_tokens:
+                    best = max(best, 6)
+                elif len(v) >= 4 and v in name:
+                    best = max(best, 5)
+                elif len(v) >= 3 and any(kt.startswith(v) for kt in kw_tokens):
+                    best = max(best, 4)
+            if best > 0:
+                matched += 1
+                quality += best
+
+        if matched > 0:
+            score = (
+                exact_slug,
+                matched,
+                quality,
+                priority,
+                active_count,
+                -len(name_tokens),
+                -len(name),
+            )
+            scored.append((score, name, common_item, kws))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+
+    results: list[dict[str, Any]] = []
+    for score, name, common_item, kws in scored[:limit]:
+        if common_item is not None:
+            results.append(common_item)
+        elif score[3] == 1:
+            desc = (
+                f"Active icon in use on this server ({', '.join(kws[:4])})"
+                if kws
+                else "Active icon in use on this server"
+            )
+            results.append(
+                {
+                    "icon": f"mdi:{name}",
+                    "description": desc,
+                    "category": "active_server_icon",
+                }
+            )
+        else:
+            desc = f"MDI icon ({', '.join(kws[:5])})" if kws else "Material Design Icon"
+            results.append(
+                {
+                    "icon": f"mdi:{name}",
+                    "description": desc,
+                    "category": "mdi",
+                }
+            )
+    return results
+
+
 def async_get_common_icons(
     hass: HomeAssistant,
     search_term: str | None = None,
     icon_to_validate: str | None = None,
 ) -> dict[str, Any]:
-    """Search common home automation icons and active server icons, or validate an icon."""
+    """Search common, active server, and full MDI catalog icons, or validate an icon."""
     # Collect and count frequencies of active icons from current server states and entity registry
-    active_icon_counts = {}
+    active_icon_counts: dict[str, int] = {}
     try:
         for state in hass.states.async_all():
             icon = state.attributes.get("icon")
@@ -808,63 +1051,52 @@ def async_get_common_icons(
     except Exception as err:
         _LOGGER.warning("Failed to collect active server icons: %s", err)
 
-    # Sort active icons by frequency (highest first) and cap at 30 to avoid context clutter
-    sorted_active = sorted(active_icon_counts.items(), key=lambda x: x[1], reverse=True)
-    top_active = [icon for icon, _ in sorted_active[:30]]
+    cleaned_validate = icon_to_validate.strip() if icon_to_validate else None
+    term = (search_term or "").strip().lower()
+    mdi_catalog = _load_mdi_icons() if (cleaned_validate or term) else None
 
-    combined_list = list(COMMON_ICONS)
-    existing_icons = {item["icon"] for item in combined_list}
-    for active_icon in top_active:
-        if active_icon not in existing_icons:
-            combined_list.append(
-                {
-                    "icon": active_icon,
-                    "description": "Active icon in use on this server",
-                    "category": "active_server_icon",
-                }
-            )
+    result: dict[str, Any] = {}
 
-    result = {}
-
-    if icon_to_validate:
-        import json
-        import os
-        import hass_frontend
-
-        name = icon_to_validate.lower()
+    if cleaned_validate:
+        name = cleaned_validate.lower()
         if name.startswith("mdi:"):
             name = name[4:]
 
-        frontend_path = hass_frontend.__path__[0]
-        json_path = os.path.join(frontend_path, "static", "mdi", "iconList.json")
-
-        valid = False
-        if os.path.exists(json_path):
-            try:
-                with open(json_path, encoding="utf-8") as f:
-                    all_icons = json.load(f)
-                valid = any(item.get("name") == name for item in all_icons)
-            except Exception as err:
-                _LOGGER.warning("Failed to load iconList.json for validation: %s", err)
-                valid = ":" in icon_to_validate
+        if mdi_catalog is not None:
+            valid = name in mdi_catalog[1]
         else:
-            valid = ":" in icon_to_validate
+            valid = ":" in cleaned_validate
         result["valid"] = valid
 
-    if search_term is not None or not icon_to_validate:
-        term = (search_term or "").strip().lower()
-        matches = []
-        for item in combined_list:
-            if (
-                not term
-                or term in item["icon"].lower()
-                or term in item["description"].lower()
-                or term in item["category"].lower()
-            ):
-                matches.append(item)
-                if len(matches) >= 50:
-                    break
-        result["icons"] = matches
+        if not valid and search_term is None:
+            suggestions = _search_icons(
+                name, COMMON_ICONS, active_icon_counts, mdi_catalog, limit=10
+            )
+            if suggestions:
+                result["suggestions"] = suggestions
+
+    if search_term is not None or not cleaned_validate:
+        if not term:
+            # Sort active icons by frequency (highest first) and cap at 30 to avoid context clutter
+            sorted_active = sorted(active_icon_counts.items(), key=lambda x: x[1], reverse=True)
+            top_active = [icon for icon, _ in sorted_active[:30]]
+
+            combined_list = list(COMMON_ICONS)
+            existing_icons = {item["icon"] for item in combined_list}
+            for active_icon in top_active:
+                if active_icon not in existing_icons:
+                    combined_list.append(
+                        {
+                            "icon": active_icon,
+                            "description": "Active icon in use on this server",
+                            "category": "active_server_icon",
+                        }
+                    )
+            result["icons"] = combined_list[:50]
+        else:
+            result["icons"] = _search_icons(
+                term, COMMON_ICONS, active_icon_counts, mdi_catalog, limit=30
+            )
 
     return result
 
@@ -1860,9 +2092,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     async def async_get_common_icons_service(call: ServiceCall) -> ServiceResponse:
-        """Get common or active home automation icons, or validate an icon."""
+        """Get common, active, or MDI catalog icons, or validate an icon."""
         search_term = call.data.get("search_term")
         icon_to_validate = call.data.get("icon_to_validate")
+        if (icon_to_validate and icon_to_validate.strip()) or (search_term and search_term.strip()):
+            await async_ensure_mdi_icons_loaded(hass)
         results = async_get_common_icons(hass, search_term, icon_to_validate)
         return results
 

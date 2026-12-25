@@ -322,3 +322,275 @@ def test_async_get_tools():
         assert "CreateAutomation" in tool_names
         assert "CreateScript" in tool_names
         assert "SomeOtherIntent" not in tool_names
+
+
+def _build_mock_mdi_catalog(entries):
+    """Build a pre-indexed MDI catalog tuple matching _load_mdi_icons output."""
+    from custom_components.automation_script_manager import _tokenize_icon_text
+
+    indexed = []
+    by_name = {}
+    for entry in entries:
+        name = entry["name"].lower()
+        keywords = entry.get("keywords", [])
+        name_tokens = _tokenize_icon_text(name)
+        kw_tokens = set()
+        for kw in keywords:
+            kw_tokens.update(_tokenize_icon_text(kw))
+        record = {
+            "name": name,
+            "icon": f"mdi:{name}",
+            "keywords": keywords,
+            "name_tokens": name_tokens,
+            "name_token_set": set(name_tokens),
+            "kw_tokens": kw_tokens,
+        }
+        indexed.append(record)
+        by_name[name] = record
+    return (indexed, by_name)
+
+
+def test_common_icons_full_mdi_search():
+    """Test searching the full MDI catalog, keywords, plurals, prefixes, and active icons."""
+    hass = MagicMock()
+
+    # Create 35 active server icons so a target icon falls beyond the old top-30 cap
+    states = []
+    for i in range(35):
+        s = MagicMock()
+        s.attributes = {"icon": f"mdi:dummy-{i}"}
+        states.append(s)
+        states.append(s)
+    rare_state = MagicMock()
+    rare_state.attributes = {"icon": "mdi:robot-vacuum"}
+    states.append(rare_state)
+    hass.states.async_all.return_value = states
+
+    ent_reg = MagicMock()
+    ent_reg.entities = {}
+
+    catalog = _build_mock_mdi_catalog(
+        [
+            {"name": "washing-machine", "keywords": ["laundry", "washer"]},
+            {"name": "delete", "keywords": ["trash", "garbage", "bin"]},
+            {"name": "trash-can", "keywords": ["delete", "garbage"]},
+            {"name": "cat", "keywords": ["animal", "pet"]},
+            {"name": "medication", "keywords": ["pill", "medicine"]},
+            {"name": "bell", "keywords": ["notification", "alert"]},
+            {"name": "pine-tree", "keywords": ["holiday", "forest"]},
+            {"name": "string-lights", "keywords": ["christmas", "holiday"]},
+            {"name": "robot-vacuum", "keywords": ["cleaning", "vacuum"]},
+        ]
+    )
+
+    with (
+        patch("homeassistant.helpers.entity_registry.async_get", return_value=ent_reg),
+        patch("custom_components.automation_script_manager._load_mdi_icons", return_value=catalog),
+    ):
+        # Multi-word/hyphenated query
+        res = async_get_common_icons(hass, search_term="washing machine")
+        assert res["icons"][0]["icon"] == "mdi:washing-machine"
+
+        # Keyword match
+        trash_icons = [item["icon"] for item in async_get_common_icons(hass, "trash")["icons"]]
+        assert "mdi:trash-can" in trash_icons
+        assert "mdi:delete" in trash_icons
+
+        # Plural query matches mdi:cat without false substring hit on mdi:medication
+        cat_icons = [item["icon"] for item in async_get_common_icons(hass, "cats")["icons"]]
+        assert cat_icons[0] == "mdi:cat"
+        assert "mdi:medication" not in cat_icons
+
+        # mdi:-prefixed search
+        bell_icons = [item["icon"] for item in async_get_common_icons(hass, "mdi:bell")["icons"]]
+        assert bell_icons[0] == "mdi:bell"
+
+        # Partial multi-word fallback
+        xmas_icons = [
+            item["icon"] for item in async_get_common_icons(hass, "christmas tree")["icons"]
+        ]
+        assert "mdi:pine-tree" in xmas_icons
+        assert "mdi:string-lights" in xmas_icons
+
+        # Active server icon beyond rank 30 is still searchable and marked active
+        vac_res = async_get_common_icons(hass, search_term="robot vacuum")["icons"]
+        assert vac_res[0]["icon"] == "mdi:robot-vacuum"
+        assert vac_res[0]["category"] == "active_server_icon"
+
+
+def test_common_icons_validation_and_suggestions():
+    """Test MDI validation, whitespace trimming, invalid suggestions, and catalog fallback."""
+    hass = MagicMock()
+    hass.states.async_all.return_value = []
+    ent_reg = MagicMock()
+    ent_reg.entities = {}
+
+    catalog = _build_mock_mdi_catalog(
+        [
+            {"name": "washing-machine", "keywords": ["laundry", "washer"]},
+            {"name": "pine-tree", "keywords": ["holiday", "forest"]},
+            {"name": "tree", "keywords": ["nature", "plant"]},
+        ]
+    )
+
+    with (
+        patch("homeassistant.helpers.entity_registry.async_get", return_value=ent_reg),
+        patch("custom_components.automation_script_manager._load_mdi_icons", return_value=catalog),
+    ):
+        assert async_get_common_icons(hass, icon_to_validate="mdi:washing-machine")["valid"] is True
+        assert (
+            async_get_common_icons(hass, icon_to_validate=" mdi:washing-machine ")["valid"] is True
+        )
+
+        invalid_res = async_get_common_icons(hass, icon_to_validate="mdi:christmas-tree")
+        assert invalid_res["valid"] is False
+        assert invalid_res.get("suggestions")
+        suggested_icons = [item["icon"] for item in invalid_res["suggestions"]]
+        assert "mdi:tree" in suggested_icons or "mdi:pine-tree" in suggested_icons
+
+    # Graceful fallback when MDI catalog is unavailable
+    with (
+        patch("homeassistant.helpers.entity_registry.async_get", return_value=ent_reg),
+        patch("custom_components.automation_script_manager._load_mdi_icons", return_value=None),
+    ):
+        assert async_get_common_icons(hass, icon_to_validate="mdi:anything")["valid"] is True
+        assert async_get_common_icons(hass, icon_to_validate="no_prefix")["valid"] is False
+
+
+@pytest.mark.asyncio
+async def test_get_common_icons_intent_responses(monkeypatch):
+    """Test GetCommonIconsIntent executor loading, fallback guidance, and suggestions."""
+    import custom_components.automation_script_manager as asm
+    from custom_components.automation_script_manager.intent import GetCommonIconsIntent
+    from homeassistant.helpers import intent
+
+    catalog = _build_mock_mdi_catalog(
+        [
+            {"name": "washing-machine", "keywords": ["laundry", "washer"]},
+            {"name": "pine-tree", "keywords": ["holiday", "forest"]},
+        ]
+    )
+
+    monkeypatch.setattr(asm, "_MDI_ICONS_CACHE", None)
+    monkeypatch.setattr(asm, "_MDI_ICONS_LOADED", False)
+
+    executor_calls = []
+
+    async def fake_executor_job(func, *args, **kwargs):
+        executor_calls.append(func)
+        return func(*args, **kwargs)
+
+    hass = MagicMock()
+    hass.states.async_all.return_value = []
+    hass.async_add_executor_job = fake_executor_job
+
+    ent_reg = MagicMock()
+    ent_reg.entities = {}
+
+    def fake_load():
+        asm._MDI_ICONS_CACHE = catalog
+        asm._MDI_ICONS_LOADED = True
+        return catalog
+
+    handler = GetCommonIconsIntent(hass)
+
+    with (
+        patch("homeassistant.helpers.entity_registry.async_get", return_value=ent_reg),
+        patch.object(asm, "_load_mdi_icons", side_effect=fake_load),
+    ):
+        # 1. Successful catalog search loads via executor when cache is cold
+        intent_search = intent.Intent(
+            hass=hass,
+            platform="test",
+            intent_type="GetCommonIcons",
+            slots={"search_term": {"value": "washing machine"}},
+            text_input="",
+            context=MagicMock(),
+            language="en",
+        )
+        resp_search = await handler.async_handle(intent_search)
+        assert executor_calls == [asm._load_mdi_icons]
+        assert "mdi:washing-machine" in resp_search.speech["plain"]["speech"]
+
+        # 2. Unmatched search term provides fallback guidance
+        intent_miss = intent.Intent(
+            hass=hass,
+            platform="test",
+            intent_type="GetCommonIcons",
+            slots={"search_term": {"value": "xyzzy_nonexistent"}},
+            text_input="",
+            context=MagicMock(),
+            language="en",
+        )
+        resp_miss = await handler.async_handle(intent_miss)
+        miss_speech = resp_miss.speech["plain"]["speech"]
+        assert "Do not keep retrying" in miss_speech
+        assert "omit" in miss_speech
+
+        # 3. Invalid icon_to_validate includes similar suggestions
+        intent_invalid = intent.Intent(
+            hass=hass,
+            platform="test",
+            intent_type="GetCommonIcons",
+            slots={"icon_to_validate": {"value": "mdi:christmas-tree"}},
+            text_input="",
+            context=MagicMock(),
+            language="en",
+        )
+        resp_invalid = await handler.async_handle(intent_invalid)
+        invalid_speech = resp_invalid.speech["plain"]["speech"]
+        assert "Similar valid icons:" in invalid_speech
+        assert "mdi:pine-tree" in invalid_speech
+
+        # 4. Valid icon without mdi: prefix tells caller to use mdi: prefix
+        intent_valid_noprefix = intent.Intent(
+            hass=hass,
+            platform="test",
+            intent_type="GetCommonIcons",
+            slots={"icon_to_validate": {"value": "pine-tree"}},
+            text_input="",
+            context=MagicMock(),
+            language="en",
+        )
+        resp_valid = await handler.async_handle(intent_valid_noprefix)
+        assert "use 'mdi:pine-tree'" in resp_valid.speech["plain"]["speech"]
+
+
+def test_common_icons_real_hass_frontend_catalog(monkeypatch):
+    """Test real hass_frontend iconList.json search and validation when available."""
+    import os
+    import custom_components.automation_script_manager as asm
+
+    try:
+        import hass_frontend
+    except ImportError:
+        pytest.skip("hass_frontend is not installed")
+
+    json_path = os.path.join(hass_frontend.__path__[0], "static", "mdi", "iconList.json")
+    if not os.path.exists(json_path):
+        pytest.skip("hass_frontend iconList.json is not present")
+
+    monkeypatch.setattr(asm, "_MDI_ICONS_CACHE", None)
+    monkeypatch.setattr(asm, "_MDI_ICONS_LOADED", False)
+
+    hass = MagicMock()
+    hass.states.async_all.return_value = []
+    ent_reg = MagicMock()
+    ent_reg.entities = {}
+
+    with patch("homeassistant.helpers.entity_registry.async_get", return_value=ent_reg):
+        for query, expected_icon in (
+            ("washing machine", "mdi:washing-machine"),
+            ("dryer", "mdi:tumble-dryer"),
+            ("dog", "mdi:dog"),
+            ("trash", "mdi:trash-can"),
+            ("christmas tree", "mdi:pine-tree"),
+            ("low battery", "mdi:battery-low"),
+        ):
+            icons = [item["icon"] for item in async_get_common_icons(hass, query)["icons"]]
+            assert expected_icon in icons, f"Expected {expected_icon} for query {query!r}: {icons}"
+
+        assert async_get_common_icons(hass, icon_to_validate="mdi:pine-tree")["valid"] is True
+        invalid_res = async_get_common_icons(hass, icon_to_validate="mdi:christmas-tree")
+        assert invalid_res["valid"] is False
+        assert invalid_res.get("suggestions")
