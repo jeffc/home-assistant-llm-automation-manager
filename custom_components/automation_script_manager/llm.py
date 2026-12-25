@@ -21,6 +21,16 @@ INTENT_TYPES = {
     "GetCommonIcons",
 }
 
+ERROR_HANDLING_PROMPT = (
+    "When using Automation & Script Manager tools, if you encounter an unrecoverable error "
+    "(such as an action blocked by security policy, a deletion restriction, an entity that "
+    "does not exist or is not exposed, no exposed notify entities, or an error that persists "
+    "after at most one or two correction attempts), STOP retrying immediately so you do not "
+    "hit the tool-call limit. Instead, clearly explain the specific error to the user in "
+    "plain language (including the exact entity, action, policy, or failure reason) rather "
+    "than replying with a generic failure message."
+)
+
 
 @callback
 def async_get_tools(hass: HomeAssistant, llm_context: LLMContext, api_id: str) -> LLMTools | None:
@@ -46,4 +56,7 @@ def async_get_tools(hass: HomeAssistant, llm_context: LLMContext, api_id: str) -
     # them available to the LLM agent.
     tools: list[Tool] = [IntentTool(handler.intent_type, handler) for handler in handlers]
 
-    return LLMTools(tools=tools)
+    try:
+        return LLMTools(tools=tools, prompt=ERROR_HANDLING_PROMPT)
+    except TypeError:
+        return LLMTools(tools=tools)

@@ -10,6 +10,62 @@ from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
+_UNRECOVERABLE_ERROR_MARKERS = (
+    "blocked by security policy",
+    "deletion restricted",
+    "not exposed to the ai assistant",
+    "trace component is not active",
+    "not supported for tracing",
+    "automations.yaml is not a list",
+    "scripts.yaml is not a dictionary",
+    "permission",
+    "unauthorized",
+)
+_UNRECOVERABLE_ERROR_INSTRUCTION = (
+    "This error is unrecoverable—do not retry this call. Explain this specific error "
+    "clearly to the user instead of giving a generic failure message."
+)
+_RETRY_OR_EXPLAIN_ERROR_INSTRUCTION = (
+    "Only retry if you can fix the specific issue above (at most once or twice). "
+    "If you cannot resolve it, stop retrying and explain this exact error clearly "
+    "to the user instead of giving a generic failure message."
+)
+
+
+def _is_unrecoverable_error(error_msg: str) -> bool:
+    """Return True if an error message indicates an unrecoverable failure."""
+    lower = error_msg.lower()
+    return any(marker in lower for marker in _UNRECOVERABLE_ERROR_MARKERS)
+
+
+def _format_error_speech(prefix: str, error_msg: str, *, unrecoverable: bool = False) -> str:
+    """Format an error message with actionable guidance for the assistant."""
+    instruction = (
+        _UNRECOVERABLE_ERROR_INSTRUCTION
+        if unrecoverable or _is_unrecoverable_error(error_msg)
+        else _RETRY_OR_EXPLAIN_ERROR_INSTRUCTION
+    )
+    headline = f"{prefix}: {error_msg}" if prefix else error_msg
+    return f"{headline}\n{instruction}"
+
+
+def _set_intent_error(
+    response: intent.IntentResponse,
+    prefix: str,
+    error_msg: str,
+    *,
+    unrecoverable: bool = False,
+    reasoning: str | None = None,
+) -> None:
+    """Populate a FAILED_TO_HANDLE intent response with clear error guidance."""
+    msg = _format_error_speech(prefix, error_msg, unrecoverable=unrecoverable)
+    response.async_set_error(intent.IntentResponseErrorCode.FAILED_TO_HANDLE, msg)
+    if reasoning:
+        response.async_set_speech(
+            f"{msg}\nReasoning: {reasoning}",
+            extra_data={"reasoning": reasoning},
+        )
+
 
 class CreateAutomationIntent(intent.IntentHandler):
     """Handle CreateAutomation intent."""
@@ -186,7 +242,13 @@ EXAMPLES OF VALID ACTIONS IN AUTOMATION action LIST:
 - Delay sequence: [{'delay': '00:01:00'}] (delay for 1 minute)
 - Conditional Action (If-Then): [{'if': [{'condition': 'state', 'entity_id': 'sun.sun',
   'state': 'below_horizon'}], 'then': [{'action': 'light.turn_on',
-  'target': {'entity_id': 'light.hallway'}}]}]"""
+  'target': {'entity_id': 'light.hallway'}}]}]
+
+ERROR HANDLING GUIDELINE: If validation or creation fails due to an unrecoverable error
+(such as an action blocked by security policy, a missing or unexposed entity that cannot be
+found, or an error that persists after 1-2 correction attempts), stop retrying immediately
+and explain the specific error clearly to the user instead of replying with a generic failure
+message."""
 
         return f"{part1}{part2}{part3}"
 
@@ -264,16 +326,27 @@ EXAMPLES OF VALID ACTIONS IN AUTOMATION action LIST:
 
         service_data["description"] = " ".join(desc_parts)
 
-        result = await hass.services.async_call(
-            DOMAIN,
-            "create_automation",
-            service_data,
-            context=intent_obj.context,
-            blocking=True,
-            return_response=True,
-        )
-
         response = intent_obj.create_response()
+        try:
+            result = await hass.services.async_call(
+                DOMAIN,
+                "create_automation",
+                service_data,
+                context=intent_obj.context,
+                blocking=True,
+                return_response=True,
+            )
+        except Exception as err:
+            _LOGGER.exception("Unexpected error calling create_automation")
+            _set_intent_error(
+                response,
+                "Failed to create automation",
+                str(err) or type(err).__name__,
+                unrecoverable=True,
+                reasoning=reasoning,
+            )
+            return response
+
         if result and result.get("success"):
             msg = f"Automation '{result.get('id')}' created successfully."
             if reasoning:
@@ -283,16 +356,12 @@ EXAMPLES OF VALID ACTIONS IN AUTOMATION action LIST:
                 response.async_set_speech(msg)
         else:
             error_msg = result.get("error") if result else "Unknown error"
-            msg = f"Failed to create automation: {error_msg}"
-            response.async_set_error(
-                intent.IntentResponseErrorCode.FAILED_TO_HANDLE,
-                msg,
+            _set_intent_error(
+                response,
+                "Failed to create automation",
+                error_msg,
+                reasoning=reasoning,
             )
-            if reasoning:
-                msg += f" Reasoning: {reasoning}"
-                response.async_set_speech(msg, extra_data={"reasoning": reasoning})
-            else:
-                response.async_set_speech(msg)
         return response
 
 
@@ -301,7 +370,10 @@ class DeleteAutomationIntent(intent.IntentHandler):
 
     intent_type = "DeleteAutomation"
     description = (
-        "Delete an automation from Home Assistant. Restricts to specific " "tag if configured."
+        "Delete an automation from Home Assistant. Restricts to specific "
+        "tag if configured. If the call fails with an unrecoverable error, "
+        "explain the specific error clearly to the user rather than retrying "
+        "or replying generically."
     )
 
     def __init__(self, hass: HomeAssistant) -> None:
@@ -327,26 +399,31 @@ class DeleteAutomationIntent(intent.IntentHandler):
             if key in slots:
                 service_data[key] = slots[key]["value"]
 
-        result = await hass.services.async_call(
-            DOMAIN,
-            "delete_automation",
-            service_data,
-            context=intent_obj.context,
-            blocking=True,
-            return_response=True,
-        )
-
         response = intent_obj.create_response()
+        try:
+            result = await hass.services.async_call(
+                DOMAIN,
+                "delete_automation",
+                service_data,
+                context=intent_obj.context,
+                blocking=True,
+                return_response=True,
+            )
+        except Exception as err:
+            _LOGGER.exception("Unexpected error calling delete_automation")
+            _set_intent_error(
+                response,
+                "Failed to delete automation",
+                str(err) or type(err).__name__,
+                unrecoverable=True,
+            )
+            return response
+
         if result and result.get("success"):
             response.async_set_speech(f"Automation '{result.get('id')}' deleted successfully.")
         else:
             error_msg = result.get("error") if result else "Unknown error"
-            msg = f"Failed to delete automation: {error_msg}"
-            response.async_set_error(
-                intent.IntentResponseErrorCode.FAILED_TO_HANDLE,
-                msg,
-            )
-            response.async_set_speech(msg)
+            _set_intent_error(response, "Failed to delete automation", error_msg)
         return response
 
 
@@ -478,7 +555,13 @@ EXAMPLES OF VALID ACTIONS IN SEQUENCE:
   'target': {'entity_id': 'light.hallway'}}]}]
 - Choose logic: [{'choose': [{'conditions': [{'condition': 'state',
   'entity_id': 'binary_sensor.motion', 'state': 'on'}], 'sequence': [{'action': 'light.turn_on',
-  'target': {'entity_id': 'light.living_room'}}]}]}]"""
+  'target': {'entity_id': 'light.living_room'}}]}]}]
+
+ERROR HANDLING GUIDELINE: If validation or creation fails due to an unrecoverable error
+(such as an action blocked by security policy, a missing or unexposed entity that cannot be
+found, or an error that persists after 1-2 correction attempts), stop retrying immediately
+and explain the specific error clearly to the user instead of replying with a generic failure
+message."""
         return part1 + part2 + part3
 
     def __init__(self, hass: HomeAssistant) -> None:
@@ -551,16 +634,27 @@ EXAMPLES OF VALID ACTIONS IN SEQUENCE:
 
         service_data["description"] = " ".join(desc_parts)
 
-        result = await hass.services.async_call(
-            DOMAIN,
-            "create_script",
-            service_data,
-            context=intent_obj.context,
-            blocking=True,
-            return_response=True,
-        )
-
         response = intent_obj.create_response()
+        try:
+            result = await hass.services.async_call(
+                DOMAIN,
+                "create_script",
+                service_data,
+                context=intent_obj.context,
+                blocking=True,
+                return_response=True,
+            )
+        except Exception as err:
+            _LOGGER.exception("Unexpected error calling create_script")
+            _set_intent_error(
+                response,
+                "Failed to create script",
+                str(err) or type(err).__name__,
+                unrecoverable=True,
+                reasoning=reasoning,
+            )
+            return response
+
         if result and result.get("success"):
             msg = f"Script '{result.get('id')}' created successfully."
             if reasoning:
@@ -570,16 +664,12 @@ EXAMPLES OF VALID ACTIONS IN SEQUENCE:
                 response.async_set_speech(msg)
         else:
             error_msg = result.get("error") if result else "Unknown error"
-            msg = f"Failed to create script: {error_msg}"
-            response.async_set_error(
-                intent.IntentResponseErrorCode.FAILED_TO_HANDLE,
-                msg,
+            _set_intent_error(
+                response,
+                "Failed to create script",
+                error_msg,
+                reasoning=reasoning,
             )
-            if reasoning:
-                msg += f" Reasoning: {reasoning}"
-                response.async_set_speech(msg, extra_data={"reasoning": reasoning})
-            else:
-                response.async_set_speech(msg)
         return response
 
 
@@ -587,7 +677,11 @@ class DeleteScriptIntent(intent.IntentHandler):
     """Handle DeleteScript intent."""
 
     intent_type = "DeleteScript"
-    description = "Delete a script from Home Assistant. Restricts to specific tag if configured."
+    description = (
+        "Delete a script from Home Assistant. Restricts to specific tag if configured. "
+        "If the call fails with an unrecoverable error, explain the specific error "
+        "clearly to the user rather than retrying or replying generically."
+    )
 
     def __init__(self, hass: HomeAssistant) -> None:
         """Initialize."""
@@ -612,26 +706,31 @@ class DeleteScriptIntent(intent.IntentHandler):
             if key in slots:
                 service_data[key] = slots[key]["value"]
 
-        result = await hass.services.async_call(
-            DOMAIN,
-            "delete_script",
-            service_data,
-            context=intent_obj.context,
-            blocking=True,
-            return_response=True,
-        )
-
         response = intent_obj.create_response()
+        try:
+            result = await hass.services.async_call(
+                DOMAIN,
+                "delete_script",
+                service_data,
+                context=intent_obj.context,
+                blocking=True,
+                return_response=True,
+            )
+        except Exception as err:
+            _LOGGER.exception("Unexpected error calling delete_script")
+            _set_intent_error(
+                response,
+                "Failed to delete script",
+                str(err) or type(err).__name__,
+                unrecoverable=True,
+            )
+            return response
+
         if result and result.get("success"):
             response.async_set_speech(f"Script '{result.get('id')}' deleted successfully.")
         else:
             error_msg = result.get("error") if result else "Unknown error"
-            msg = f"Failed to delete script: {error_msg}"
-            response.async_set_error(
-                intent.IntentResponseErrorCode.FAILED_TO_HANDLE,
-                msg,
-            )
-            response.async_set_speech(msg)
+            _set_intent_error(response, "Failed to delete script", error_msg)
         return response
 
 
@@ -640,7 +739,9 @@ class GetExposedNotifyEntitiesIntent(intent.IntentHandler):
 
     intent_type = "GetExposedNotifyEntities"
     description = (
-        "Get the list of notify entities that are exposed to the " "AI/conversation assistant."
+        "Get the list of notify entities that are exposed to the AI/conversation assistant. "
+        "If none are exposed or the call fails with an unrecoverable error, explain this "
+        "clearly to the user rather than retrying or guessing unexposed entity IDs."
     )
 
     def __init__(self, hass: HomeAssistant) -> None:
@@ -651,23 +752,41 @@ class GetExposedNotifyEntitiesIntent(intent.IntentHandler):
     async def async_handle(self, intent_obj: intent.Intent) -> intent.IntentResponse:
         """Handle the intent."""
         hass = intent_obj.hass
+        response = intent_obj.create_response()
 
         try:
-            from homeassistant.components.homeassistant.exposed_entities import async_should_expose
+            try:
+                from homeassistant.components.homeassistant.exposed_entities import (
+                    async_should_expose,
+                )
 
-            has_expose_helper = True
-        except ImportError:
-            has_expose_helper = False
+                has_expose_helper = True
+            except ImportError:
+                has_expose_helper = False
 
-        exposed_entities = []
+            if not has_expose_helper:
+                _set_intent_error(
+                    response,
+                    "Failed to list exposed notify entities",
+                    "Home Assistant exposed_entities helper is unavailable.",
+                    unrecoverable=True,
+                )
+                return response
 
-        if has_expose_helper:
+            exposed_entities = []
             for state in hass.states.async_all("notify"):
                 entity_id = state.entity_id
                 if async_should_expose(hass, "conversation", entity_id):
                     exposed_entities.append(f"- {entity_id} ({state.name})")
-
-        response = intent_obj.create_response()
+        except Exception as err:
+            _LOGGER.exception("Unexpected error in GetExposedNotifyEntities")
+            _set_intent_error(
+                response,
+                "Failed to list exposed notify entities",
+                str(err) or type(err).__name__,
+                unrecoverable=True,
+            )
+            return response
 
         if exposed_entities:
             entities_str = "\n".join(exposed_entities)
@@ -676,7 +795,9 @@ class GetExposedNotifyEntitiesIntent(intent.IntentHandler):
             )
         else:
             response.async_set_speech(
-                "No notify entities are currently exposed to the " "AI/conversation assistant."
+                "No notify entities are currently exposed to the AI/conversation assistant. "
+                "Do not guess unexposed notify.* entity IDs or keep retrying—explain clearly "
+                "to the user that no notify entities are exposed to Assist."
             )
 
         return response
@@ -699,30 +820,42 @@ class EnumerateActionsIntent(intent.IntentHandler):
     async def async_handle(self, intent_obj: intent.Intent) -> intent.IntentResponse:
         """Handle the intent."""
         hass = intent_obj.hass
-
-        from homeassistant.helpers.service import async_get_all_descriptions
-
-        descriptions = await async_get_all_descriptions(hass)
-
-        entry = next(iter(hass.config_entries.async_entries(DOMAIN)), None)
-        options = entry.options if entry else {}
-
-        lines = []
-        for domain, services in sorted(descriptions.items()):
-            for service_name, service_info in sorted(services.items()):
-                from . import is_action_allowed
-
-                if not is_action_allowed(domain, service_name, options):
-                    continue
-                desc = service_info.get("description", "No description available.")
-                lines.append(f"- {domain}.{service_name}: {desc}")
-
         response = intent_obj.create_response()
+
+        try:
+            from homeassistant.helpers.service import async_get_all_descriptions
+            from . import is_action_allowed
+
+            descriptions = await async_get_all_descriptions(hass)
+
+            entry = next(iter(hass.config_entries.async_entries(DOMAIN)), None)
+            options = entry.options if entry else {}
+
+            lines = []
+            for domain, services in sorted(descriptions.items()):
+                for service_name, service_info in sorted(services.items()):
+                    if not is_action_allowed(domain, service_name, options):
+                        continue
+                    desc = service_info.get("description", "No description available.")
+                    lines.append(f"- {domain}.{service_name}: {desc}")
+        except Exception as err:
+            _LOGGER.exception("Unexpected error in EnumerateActions")
+            _set_intent_error(
+                response,
+                "Failed to list available actions",
+                str(err) or type(err).__name__,
+                unrecoverable=True,
+            )
+            return response
+
         if lines:
             actions_list = "\n".join(lines)
             response.async_set_speech(f"Here are all available actions:\n{actions_list}")
         else:
-            response.async_set_speech("No actions found.")
+            response.async_set_speech(
+                "No actions are currently permitted by the configured security policy. "
+                "Do not keep retrying—explain this to the user."
+            )
 
         return response
 
@@ -731,7 +864,11 @@ class GetActionDetailsIntent(intent.IntentHandler):
     """Handle GetActionDetails intent."""
 
     intent_type = "GetActionDetails"
-    description = "Get detailed information about an action (service) and its arguments."
+    description = (
+        "Get detailed information about an action (service) and its arguments. "
+        "If the action is blocked by security policy or fails with an unrecoverable "
+        "error, explain the specific error clearly to the user rather than retrying."
+    )
 
     def __init__(self, hass: HomeAssistant) -> None:
         """Initialize."""
@@ -751,29 +888,57 @@ class GetActionDetailsIntent(intent.IntentHandler):
         slots = intent_obj.slots
 
         action_name = slots["action_name"]["value"].strip()
+        response = intent_obj.create_response()
 
         if "." not in action_name:
-            response = intent_obj.create_response()
-            response.async_set_speech(
-                f"Invalid action name '{action_name}'. Please specify it in the format "
-                "'domain.action' (e.g. 'light.turn_on')."
+            _set_intent_error(
+                response,
+                "Invalid action name",
+                f"'{action_name}' must be in the format 'domain.action' (e.g. 'light.turn_on').",
             )
             return response
 
         domain, service = action_name.split(".", 1)
 
-        from homeassistant.helpers.service import async_get_all_descriptions
+        try:
+            from homeassistant.helpers.service import async_get_all_descriptions
+            from . import is_action_allowed_with_reason
 
-        descriptions = await async_get_all_descriptions(hass)
+            descriptions = await async_get_all_descriptions(hass)
 
-        response = intent_obj.create_response()
+            domain_services = descriptions.get(domain)
+            if not domain_services or service not in domain_services:
+                _set_intent_error(
+                    response,
+                    f"Action '{action_name}' was not found",
+                    "Check available actions with EnumerateActions or explain to the user "
+                    "that this action does not exist in Home Assistant.",
+                )
+                return response
 
-        domain_services = descriptions.get(domain)
-        if not domain_services or service not in domain_services:
-            response.async_set_speech(f"Action '{action_name}' was not found.")
+            entry = next(iter(hass.config_entries.async_entries(DOMAIN)), None)
+            options = entry.options if entry else {}
+            allowed, reason = is_action_allowed_with_reason(domain, service, options)
+            if not allowed:
+                _set_intent_error(
+                    response,
+                    f"Action '{action_name}' is blocked by security policy",
+                    reason,
+                    unrecoverable=True,
+                )
+                return response
+
+            service_info = domain_services[service]
+        except Exception as err:
+            _LOGGER.exception("Unexpected error in GetActionDetails for '%s'", action_name)
+            _set_intent_error(
+                response,
+                f"Failed to get details for action '{action_name}'",
+                str(err) or type(err).__name__,
+                unrecoverable=True,
+            )
             return response
 
-        service_info = domain_services[service]
         desc = service_info.get("description", "No description available.")
 
         speech_parts = [
@@ -803,7 +968,10 @@ class GetEntityTracesIntent(intent.IntentHandler):
     intent_type = "GetEntityTraces"
     description = (
         "Get execution traces and recent run details for a specific "
-        "automation or script entity. Only exposed entities are allowed."
+        "automation or script entity. Only exposed entities are allowed. "
+        "If the entity is not exposed or fetching traces fails with an "
+        "unrecoverable error, explain the specific error clearly to the user "
+        "rather than retrying or replying generically."
     )
 
     def __init__(self, hass: HomeAssistant) -> None:
@@ -829,24 +997,30 @@ class GetEntityTracesIntent(intent.IntentHandler):
 
         response = intent_obj.create_response()
 
-        # Enforce exposed-only restriction for conversation/LLM
-        from homeassistant.components.homeassistant.exposed_entities import (
-            async_should_expose,
-        )
-
-        if not async_should_expose(hass, "conversation", entity_id):
-            response.async_set_speech(
-                f"Entity '{entity_id}' is not exposed to the AI assistant. "
-                "You cannot query its execution traces."
-            )
-            return response
-
-        from . import async_fetch_entity_traces
-
         try:
+            # Enforce exposed-only restriction for conversation/LLM
+            from homeassistant.components.homeassistant.exposed_entities import (
+                async_should_expose,
+            )
+
+            if not async_should_expose(hass, "conversation", entity_id):
+                _set_intent_error(
+                    response,
+                    "Cannot query execution traces",
+                    f"Entity '{entity_id}' is not exposed to the AI assistant.",
+                    unrecoverable=True,
+                )
+                return response
+
+            from . import async_fetch_entity_traces
+
             traces_data = await async_fetch_entity_traces(hass, entity_id, run_id)
         except Exception as err:
-            response.async_set_speech(f"Failed to fetch execution traces for '{entity_id}': {err}")
+            _set_intent_error(
+                response,
+                f"Failed to fetch execution traces for '{entity_id}'",
+                str(err) or type(err).__name__,
+            )
             return response
 
         recent_runs = traces_data.get("recent_runs", [])
@@ -891,7 +1065,9 @@ class GetTemplateHelperDocsIntent(intent.IntentHandler):
     intent_type = "GetTemplateHelperDocs"
     description = (
         "Get documentation for available Jinja2 template helper functions, "
-        "filters, and tests registered in Home Assistant."
+        "filters, and tests registered in Home Assistant. If the call fails "
+        "with an unrecoverable error, explain the specific error clearly to "
+        "the user rather than retrying or replying generically."
     )
 
     def __init__(self, hass: HomeAssistant) -> None:
@@ -917,12 +1093,17 @@ class GetTemplateHelperDocsIntent(intent.IntentHandler):
 
         response = intent_obj.create_response()
 
-        from . import async_get_template_helper_docs
-
         try:
+            from . import async_get_template_helper_docs
+
             docs = await async_get_template_helper_docs(hass, search_term, only_custom)
         except Exception as err:
-            response.async_set_speech(f"Failed to fetch template helper documentation: {err}")
+            _set_intent_error(
+                response,
+                "Failed to fetch template helper documentation",
+                str(err) or type(err).__name__,
+                unrecoverable=True,
+            )
             return response
 
         speech_parts = ["Jinja2 Template Helper Documentation:"]
@@ -936,7 +1117,13 @@ class GetTemplateHelperDocsIntent(intent.IntentHandler):
                     speech_parts.append(f"- `{h['name']}{h['signature']}`: {desc_first_line}")
 
         if len(speech_parts) == 1:
-            speech_parts.append("No matching template helpers found.")
+            hint = (
+                " You may try once with only_custom=False, or stop retrying and proceed "
+                "or explain clearly to the user."
+                if only_custom
+                else " Do not keep retrying searches endlessly."
+            )
+            speech_parts.append(f"No matching template helpers found.{hint}")
 
         response.async_set_speech("\n".join(speech_parts))
         return response
@@ -949,7 +1136,9 @@ class RenderTemplateIntent(intent.IntentHandler):
     description = (
         "Evaluate (render) a Jinja2 template and return the result. "
         "Useful for testing template expressions or rendering dynamic outputs "
-        "to return to the user."
+        "to return to the user. If rendering fails with an unrecoverable error, "
+        "explain the specific error clearly to the user rather than retrying "
+        "or replying generically."
     )
 
     def __init__(self, hass: HomeAssistant) -> None:
@@ -975,13 +1164,17 @@ class RenderTemplateIntent(intent.IntentHandler):
 
         response = intent_obj.create_response()
 
-        from . import async_evaluate_template
-
         try:
+            from . import async_evaluate_template
+
             result = await async_evaluate_template(hass, template_str, variables)
             response.async_set_speech(f"Template rendered successfully:\n{result}")
         except Exception as err:
-            response.async_set_speech(f"Failed to render template: {err}")
+            _set_intent_error(
+                response,
+                "Failed to render template",
+                str(err) or type(err).__name__,
+            )
 
         return response
 
@@ -1022,12 +1215,24 @@ class GetCommonIconsIntent(intent.IntentHandler):
 
         response = intent_obj.create_response()
 
-        from . import async_ensure_mdi_icons_loaded, async_get_common_icons
+        try:
+            from . import async_ensure_mdi_icons_loaded, async_get_common_icons
 
-        if (icon_to_validate and icon_to_validate.strip()) or (search_term and search_term.strip()):
-            await async_ensure_mdi_icons_loaded(intent_obj.hass)
+            if (icon_to_validate and icon_to_validate.strip()) or (
+                search_term and search_term.strip()
+            ):
+                await async_ensure_mdi_icons_loaded(intent_obj.hass)
 
-        result = async_get_common_icons(intent_obj.hass, search_term, icon_to_validate)
+            result = async_get_common_icons(intent_obj.hass, search_term, icon_to_validate)
+        except Exception as err:
+            _LOGGER.exception("Unexpected error in GetCommonIcons")
+            _set_intent_error(
+                response,
+                "Failed to look up icons",
+                str(err) or type(err).__name__,
+                unrecoverable=True,
+            )
+            return response
 
         speech_parts = []
         cleaned_validate = icon_to_validate.strip() if icon_to_validate else None

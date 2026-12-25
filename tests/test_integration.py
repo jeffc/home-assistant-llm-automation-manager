@@ -594,3 +594,275 @@ def test_common_icons_real_hass_frontend_catalog(monkeypatch):
         invalid_res = async_get_common_icons(hass, icon_to_validate="mdi:christmas-tree")
         assert invalid_res["valid"] is False
         assert invalid_res.get("suggestions")
+
+
+def test_llm_tools_includes_error_handling_prompt():
+    """Test that async_get_tools exposes error-handling guidance in prompt."""
+    from custom_components.automation_script_manager.llm import async_get_tools
+    from homeassistant.helpers.llm import LLM_API_ASSIST
+
+    hass = MagicMock()
+    llm_context = MagicMock()
+    mock_handler = MagicMock()
+    mock_handler.intent_type = "CreateAutomation"
+
+    with patch("homeassistant.helpers.intent.async_get", return_value=[mock_handler]):
+        res = async_get_tools(hass, llm_context, LLM_API_ASSIST)
+        assert res is not None
+        assert res.prompt is not None
+        assert "STOP retrying" in res.prompt
+        assert "explain the specific error" in res.prompt
+
+
+@pytest.mark.asyncio
+async def test_intent_unrecoverable_and_unexpected_errors():
+    """Test intent handlers report unrecoverable and unexpected errors clearly."""
+    from unittest.mock import AsyncMock
+    from homeassistant.helpers import intent
+    from custom_components.automation_script_manager.intent import (
+        CreateAutomationIntent,
+        CreateScriptIntent,
+        DeleteAutomationIntent,
+        GetActionDetailsIntent,
+        GetEntityTracesIntent,
+        GetExposedNotifyEntitiesIntent,
+        RenderTemplateIntent,
+    )
+
+    def _make_intent(hass, intent_type, slots):
+        return intent.Intent(
+            hass=hass,
+            platform="test",
+            intent_type=intent_type,
+            slots={k: {"value": v} for k, v in slots.items()},
+            text_input="",
+            context=MagicMock(),
+            language="en",
+        )
+
+    entry = MagicMock()
+    entry.options = {
+        "debug_mode": False,
+        "allow_regexes": ".*",
+        "disallow_regexes": "homeassistant\\..*",
+    }
+
+    # 1. CreateAutomationIntent with security policy block
+    hass = MagicMock()
+    hass.config_entries.async_entries.return_value = [entry]
+    hass.services.async_call = AsyncMock(
+        return_value={
+            "success": False,
+            "error": (
+                "Action 'homeassistant.restart' is blocked by security policy "
+                "(Blocked by regex denylist (matched 'homeassistant\\..*'))"
+            ),
+        }
+    )
+    resp = await CreateAutomationIntent(hass).async_handle(
+        _make_intent(
+            hass,
+            "CreateAutomation",
+            {
+                "trigger": [{"platform": "time", "at": "10:00:00"}],
+                "action": [{"action": "homeassistant.restart"}],
+            },
+        )
+    )
+    assert resp.response_type is intent.IntentResponseType.ERROR
+    assert resp.error_code is intent.IntentResponseErrorCode.FAILED_TO_HANDLE
+    speech = resp.speech["plain"]["speech"]
+    assert "Blocked by regex denylist" in speech
+    assert "unrecoverable" in speech.lower()
+    assert "explain this specific error" in speech.lower()
+
+    # 2. CreateAutomationIntent catches unexpected exceptions cleanly
+    hass.services.async_call = AsyncMock(side_effect=RuntimeError("disk full"))
+    resp = await CreateAutomationIntent(hass).async_handle(
+        _make_intent(
+            hass,
+            "CreateAutomation",
+            {
+                "trigger": [{"platform": "time", "at": "10:00:00"}],
+                "action": [{"action": "light.turn_on"}],
+            },
+        )
+    )
+    assert resp.response_type is intent.IntentResponseType.ERROR
+    assert resp.error_code is intent.IntentResponseErrorCode.FAILED_TO_HANDLE
+    speech = resp.speech["plain"]["speech"]
+    assert "disk full" in speech
+    assert "unrecoverable" in speech.lower()
+
+    # 3. DeleteAutomationIntent with deletion restriction
+    hass.services.async_call = AsyncMock(
+        return_value={
+            "success": False,
+            "error": "Deletion restricted: Automation 'abc' does not have the required tag 'AI'",
+        }
+    )
+    resp = await DeleteAutomationIntent(hass).async_handle(
+        _make_intent(hass, "DeleteAutomation", {"id": "abc"})
+    )
+    assert resp.response_type is intent.IntentResponseType.ERROR
+    assert resp.error_code is intent.IntentResponseErrorCode.FAILED_TO_HANDLE
+    assert "unrecoverable" in resp.speech["plain"]["speech"].lower()
+
+    # 4. CreateScriptIntent with entity-not-found and unexpected exception
+    hass.services.async_call = AsyncMock(
+        return_value={
+            "success": False,
+            "error": "Entity ID 'light.missing' does not exist in Home Assistant",
+        }
+    )
+    resp = await CreateScriptIntent(hass).async_handle(
+        _make_intent(
+            hass,
+            "CreateScript",
+            {"id": "s1", "sequence": [{"action": "light.turn_on"}]},
+        )
+    )
+    assert resp.response_type is intent.IntentResponseType.ERROR
+    assert resp.error_code is intent.IntentResponseErrorCode.FAILED_TO_HANDLE
+    speech = resp.speech["plain"]["speech"]
+    assert "light.missing" in speech
+    assert "at most once or twice" in speech.lower()
+    assert "explain this exact error" in speech.lower()
+
+    hass.services.async_call = AsyncMock(side_effect=OSError("read-only filesystem"))
+    resp = await CreateScriptIntent(hass).async_handle(
+        _make_intent(
+            hass,
+            "CreateScript",
+            {"id": "s1", "sequence": [{"action": "light.turn_on"}]},
+        )
+    )
+    assert resp.response_type is intent.IntentResponseType.ERROR
+    assert resp.error_code is intent.IntentResponseErrorCode.FAILED_TO_HANDLE
+    speech = resp.speech["plain"]["speech"]
+    assert "read-only filesystem" in speech
+    assert "unrecoverable" in speech.lower()
+
+    # 5. GetEntityTracesIntent on unexposed entity
+    with patch(
+        "homeassistant.components.homeassistant.exposed_entities.async_should_expose",
+        return_value=False,
+    ):
+        resp = await GetEntityTracesIntent(hass).async_handle(
+            _make_intent(hass, "GetEntityTraces", {"entity_id": "automation.secret"})
+        )
+    assert resp.response_type is intent.IntentResponseType.ERROR
+    assert resp.error_code is intent.IntentResponseErrorCode.FAILED_TO_HANDLE
+    assert "unrecoverable" in resp.speech["plain"]["speech"].lower()
+
+    # 6. GetActionDetailsIntent on policy-blocked and missing actions
+    descriptions = {"homeassistant": {"restart": {"description": "Restart HA"}}}
+    with patch(
+        "homeassistant.helpers.service.async_get_all_descriptions",
+        new=AsyncMock(return_value=descriptions),
+    ):
+        resp = await GetActionDetailsIntent(hass).async_handle(
+            _make_intent(hass, "GetActionDetails", {"action_name": "homeassistant.restart"})
+        )
+        assert resp.response_type is intent.IntentResponseType.ERROR
+        assert resp.error_code is intent.IntentResponseErrorCode.FAILED_TO_HANDLE
+        speech = resp.speech["plain"]["speech"]
+        assert "regex denylist" in speech
+        assert "unrecoverable" in speech.lower()
+
+        resp_missing = await GetActionDetailsIntent(hass).async_handle(
+            _make_intent(hass, "GetActionDetails", {"action_name": "fake.action"})
+        )
+        assert resp_missing.response_type is intent.IntentResponseType.ERROR
+        assert resp_missing.error_code is intent.IntentResponseErrorCode.FAILED_TO_HANDLE
+        assert "fake.action" in resp_missing.speech["plain"]["speech"]
+
+    # 7. RenderTemplateIntent on failing template
+    with patch(
+        "custom_components.automation_script_manager.async_evaluate_template",
+        new=AsyncMock(side_effect=ValueError("bad template syntax")),
+    ):
+        resp = await RenderTemplateIntent(hass).async_handle(
+            _make_intent(hass, "RenderTemplate", {"template": "{{ bad"})
+        )
+    assert resp.response_type is intent.IntentResponseType.ERROR
+    assert resp.error_code is intent.IntentResponseErrorCode.FAILED_TO_HANDLE
+    speech = resp.speech["plain"]["speech"]
+    assert "bad template syntax" in speech
+    assert "explain this exact error" in speech.lower()
+
+    # 8. GetExposedNotifyEntitiesIntent when no notify entities are exposed
+    hass.states.async_all.return_value = []
+    with patch(
+        "homeassistant.components.homeassistant.exposed_entities.async_should_expose",
+        return_value=False,
+    ):
+        resp = await GetExposedNotifyEntitiesIntent(hass).async_handle(
+            _make_intent(hass, "GetExposedNotifyEntities", {})
+        )
+    speech = resp.speech["plain"]["speech"]
+    assert "Do not guess unexposed notify.*" in speech
+    assert "explain clearly to the user" in speech.lower()
+
+
+@pytest.mark.asyncio
+async def test_security_policy_block_includes_reason():
+    """Test create_automation and create_script include the regex policy reason on block."""
+    from custom_components.automation_script_manager import async_setup_entry
+    from homeassistant.core import ServiceCall
+
+    hass = MagicMock()
+    hass.states.get.return_value = MagicMock()
+    hass.services.async_services.return_value = {"homeassistant": {"restart": {}}}
+
+    entry = MagicMock()
+    entry.options = {
+        "allow_regexes": ".*",
+        "disallow_regexes": "homeassistant\\..*",
+        "expose_llm_tools": False,
+    }
+    hass.config_entries.async_entries.return_value = [entry]
+
+    registered_services = {}
+
+    def mock_register(domain, service, func, schema=None, supports_response=None):
+        if domain == "automation_script_manager":
+            registered_services[service] = func
+
+    hass.services.async_register = mock_register
+    await async_setup_entry(hass, entry)
+
+    ent_reg = MagicMock()
+    ent_reg.async_get.return_value = MagicMock()
+
+    with patch("homeassistant.helpers.entity_registry.async_get", return_value=ent_reg):
+        auto_call = ServiceCall(
+            hass,
+            "automation_script_manager",
+            "create_automation",
+            {
+                "id": "blocked_auto",
+                "trigger": [{"platform": "time", "at": "10:00:00"}],
+                "action": [{"action": "homeassistant.restart"}],
+                "validate_only": True,
+            },
+        )
+        auto_res = await registered_services["create_automation"](auto_call)
+        assert auto_res["success"] is False
+        assert "blocked by security policy" in auto_res["error"]
+        assert "regex denylist" in auto_res["error"]
+
+        script_call = ServiceCall(
+            hass,
+            "automation_script_manager",
+            "create_script",
+            {
+                "id": "blocked_script",
+                "sequence": [{"action": "homeassistant.restart"}],
+                "validate_only": True,
+            },
+        )
+        script_res = await registered_services["create_script"](script_call)
+        assert script_res["success"] is False
+        assert "blocked by security policy" in script_res["error"]
+        assert "regex denylist" in script_res["error"]

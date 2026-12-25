@@ -1412,8 +1412,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 domain, service = act.split(".", 1)
                 if domain not in domain_services or service not in domain_services[domain]:
                     raise ValueError(f"Action '{act}' is not registered in Home Assistant")
-                if not is_action_allowed(domain, service, options):
-                    raise ValueError(f"Action '{act}' is blocked by security policy")
+                allowed, reason = is_action_allowed_with_reason(domain, service, options)
+                if not allowed:
+                    raise ValueError(f"Action '{act}' is blocked by security policy ({reason})")
 
             # Validate any template syntax recursively
             _validate_templates(hass, config_data)
@@ -1756,8 +1757,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 domain, service = act.split(".", 1)
                 if domain not in domain_services or service not in domain_services[domain]:
                     raise ValueError(f"Action '{act}' is not registered in Home Assistant")
-                if not is_action_allowed(domain, service, options):
-                    raise ValueError(f"Action '{act}' is blocked by security policy")
+                allowed, reason = is_action_allowed_with_reason(domain, service, options)
+                if not allowed:
+                    raise ValueError(f"Action '{act}' is blocked by security policy ({reason})")
 
             # Validate any template syntax recursively
             _validate_templates(hass, config_data)
